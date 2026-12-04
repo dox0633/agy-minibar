@@ -15,6 +15,21 @@
 
 
 
+## [1.9.2] - 2026-12-04
+
+### 根治退出重登触发 `loadCodeAssist: context canceled` 报错、修复账号显示错位与多窗口切号加固
+
+- **彻底根治退出登录再重新 OAuth 授权时弹出 `Post "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": context canceled`**：
+  - **纯本地 TCP 探活取代配额 RPC 探活**：`discoverLsConnection()` 极速路径（`fast-path-tcp`）与待命模式（`STANDBY`）改为纯本地回环 TCP 端口探测 + 精确 PID 反查，不再以 `800ms / 1000ms` 短超时向 Language Server 并发发送 `RetrieveUserQuotaSummary`，根除短超时断开连接导致 LS 端 Go `singleflight` 被连坐取消的踩踏故障，同时消除日志中刷屏的 `TLS handshake error`。
+  - **未登录 / 登录过渡期静默让路与 5 秒校验缓冲**：`postHttp()` / `rpc()` 显式识别 `You are not logged into Antigravity` / `error getting token source` 未登录响应，不再误判为失联而触发端口重扫或 `LS_LOST_AUTO_EXIT` 自杀循环；检测到新凭据刚落地后自动开启 5 秒独占让行缓冲（`loginSettleUntil`），将 `loadCodeAssist` 与登录校验通道完整让给官方 OAuth 流程。
+  - **放宽正常配额查询超时**：将 `RetrieveUserQuotaSummary` 及默认 RPC 超时统一提升至 `10s`，避免跨国网络代理波动下客户端提前断开。
+- **修复手动退出重登其他账号后状态栏仍显示旧账号的问题**：
+  - **以系统凭据为唯一权威真相**：Windows 下退出登录凭据为空时不再降级读取过时的 `google_accounts.json` 冒充旧号；通过 0ms 轻量监控宿主 `app_storage.json` 变更 + 定时防抖复核，检测到外部登录切换后自动更新状态栏显示、备份新号 token 并原子同步 `google_accounts.json` 与 `active-account.json`；同步兼容 macOS / Linux 宿主存储路径与未登录恢复逻辑。
+- **单窗口精准重启 LS、启动宽限期与运维加固**：
+  - `fast-path-tcp` 同步缓存当前窗口 `language_server.exe` 真实 PID，`resolveCurrentLsPid()` 切号时精准重启当前窗口对应的 LS 实例，避免多开窗口互相误杀；新增 25s 启动握手宽限期（`LS_BOOT_GRACE_MS`）、120s 刷新 token 自动回写与切号同步宿主 `app_storage.json` 最近登录用户名。
+  - 为 `minibar.log` 增加超 2 MB 自动截断轮转（保留末尾 400 KB），防止长期运行日志无限膨胀。
+  - 精简 `plugin.json` 中 `suggestedPrompts` 为 3 条，消除 Antigravity 2.35+ 宿主启动时的 `Truncating suggested_prompts from 4 to 3` 警告。
+
 ## [1.9.1] - 2026-11-27
 
 ### 修复 Windows 双击批处理 (`一键安装与修复.bat`) 换行符导致乱码报错的问题

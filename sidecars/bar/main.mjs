@@ -8,6 +8,7 @@ import { exec, execSync, spawn } from 'node:child_process';
 import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,9 +27,37 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const INJECT_PATH = join(__dirname, 'inject.js');
 const LOGFILE = join(__dirname, 'minibar.log');
 
+const LOG_MAX_BYTES = 2 * 1024 * 1024;
+const LOG_KEEP_BYTES = 400 * 1024;
+let _logWrites = 0;
+
+function trimLogIfNeeded() {
+  try {
+    const st = statSync(LOGFILE);
+    if (st.size <= LOG_MAX_BYTES) return;
+    const fd = openSync(LOGFILE, 'r');
+    let tail = '';
+    try {
+      const start = Math.max(0, st.size - LOG_KEEP_BYTES);
+      const len = st.size - start;
+      const buf = Buffer.alloc(len);
+      readSync(fd, buf, 0, len, start);
+      tail = buf.toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+    const nl = tail.indexOf('\n');
+    const clean = nl >= 0 ? tail.slice(nl + 1) : tail;
+    const tmp = `${LOGFILE}.tmp.${process.pid}`;
+    writeFileSync(tmp, clean, 'utf8');
+    renameSync(tmp, LOGFILE);
+  } catch {}
+}
+
 function log(...a) {
   try {
     appendFileSync(LOGFILE, `[${new Date().toISOString()}] ` + a.map(v => typeof v === 'string' ? v : JSON.stringify(v)).join(' ') + '\n');
+    if (++_logWrites % 60 === 0) trimLogIfNeeded();
   } catch {}
 }
 process.on('uncaughtException', e => {
@@ -47,8 +76,65 @@ function LIB_DIR_TEMP() {
   return join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-minibar');
 }
 
-/* ---------------- 单实例守卫（见下方实现） ---------------- */
+/* ---------------- 单实例守卫与前置连接状态（避免顶层 await 待命触发 TDZ） ---------------- */
 const LOCK_FILE = join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-minibar.lock');
+const IS_WIN = process.platform === 'win32';
+const BOOT_AT = Date.now();
+const LS_BOOT_GRACE_MS = 25000;
+let lsConn = { at: 0, base: '', csrf: '', pid: 0 };
+let lastRpcError = { code: 0, text: '', at: 0 };
+let lsFailureCount = 0;
+let lastCredSyncAt = 0;
+let lastCredPollAt = 0;
+let lastAppStorageMtime = 0;
+let lastUnauthLogAt = 0;
+let credAbsent = false;
+let credNullStreak = 0;
+let lsLoggedOutUntil = 0;
+let loginSettleUntil = 0;
+
+function isUnauthResponse(status, body) {
+  const s = String(body || '').toLowerCase();
+  if (s.includes('not logged into antigravity') || s.includes('error getting token source') || s.includes('unauthenticated')) {
+    return true;
+  }
+  return status === 403 && s.includes('not logged');
+}
+
+function probeTcpAlive(addr, timeout = 800) {
+  const raw = String(addr || '').trim();
+  const idx = raw.lastIndexOf(':');
+  if (idx <= 0) return Promise.resolve(false);
+  const hostRaw = raw.slice(0, idx).replace(/^\[|\]$/g, '');
+  const port = Number(raw.slice(idx + 1));
+  if (!Number.isFinite(port) || port <= 0) return Promise.resolve(false);
+  const host = (hostRaw === 'localhost' || !hostRaw) ? '127.0.0.1' : hostRaw;
+  return new Promise(resolve => {
+    let settled = false;
+    const done = ok => { if (!settled) { settled = true; try { sock.destroy(); } catch {} resolve(ok); } };
+    const sock = net.createConnection({ host, port });
+    sock.setTimeout(timeout, () => done(false));
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+  });
+}
+
+function isValidQuotaPayload(data) {
+  const p = data && data.response !== undefined ? data.response : data;
+  return Boolean(p && typeof p === 'object' && (Array.isArray(p.groups) || Array.isArray(p.buckets)));
+}
+
+function isValidRpcResponse(method, res) {
+  if (!res || !res.ok) return false;
+  if (method === 'RetrieveUserQuotaSummary') return isValidQuotaPayload(res.data);
+  return true;
+}
+
+function yieldLockAndExit(tag, detail) {
+  log(tag, detail);
+  try { unlinkSync(LOCK_FILE); } catch {}
+  process.exit(0);
+}
 
 function acquireSingletonLock() {
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -87,12 +173,12 @@ if (!acquireSingletonLock()) {
   while (!acquireSingletonLock()) {
     await new Promise(r => setTimeout(r, 5000));
     standbyTicks++;
-    // 每 20 秒检查自己关联的 LS 是否还在监听；若自身所属的 LS 早已死亡，主动退出避免无意义待命堆积
+    // 每 20 秒纯本地 TCP 探活关联 LS 端口（零 RPC、绝不触发上游 loadCodeAssist）；若所属 LS 已死则退出
     if (standbyTicks % 4 === 0 && process.env.ANTIGRAVITY_LS_ADDRESS) {
       try {
-        const ping = await postHttp(`http://${process.env.ANTIGRAVITY_LS_ADDRESS}`, 'RetrieveUserQuotaSummary', {}, process.env.ANTIGRAVITY_CSRF_TOKEN, 800);
-        if (!ping.ok && (ping.err || ping.status === 401)) {
-          log('STANDBY_DEAD_EXIT', `creator LS is gone; exiting pid=${process.pid}`);
+        const alive = await probeTcpAlive(process.env.ANTIGRAVITY_LS_ADDRESS, 800);
+        if (!alive) {
+          log('STANDBY_DEAD_EXIT', `creator LS port closed; exiting pid=${process.pid}`);
           process.exit(0);
         }
       } catch {}
@@ -282,27 +368,59 @@ function getTokenUsage() {
 
 /* ---------------- Language Server RPC & 动态发现 ---------------- */
 
-let lsConn = { at: 0, base: '', csrf: '', pid: 0 };
+function resolveLsPidByPort(port) {
+  if (!IS_WIN) return 0;
+  const p = Number(port);
+  if (!Number.isFinite(p) || p <= 0) return 0;
+  try {
+    const netstat = execSync('netstat -ano -p tcp', { encoding: 'utf8', windowsHide: true, timeout: 3000 });
+    for (const line of netstat.split(/\r?\n/)) {
+      if (!line.includes('LISTENING')) continue;
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 5) continue;
+      const localAddr = parts[1] || '';
+      const lastColon = localAddr.lastIndexOf(':');
+      if (lastColon < 0 || Number(localAddr.slice(lastColon + 1)) !== p) continue;
+      const candPid = Number(parts[4]);
+      if (candPid > 0) {
+        const check = execSync(`tasklist /FI "PID eq ${candPid}" /FO CSV /NH`, {
+          encoding: 'utf8', windowsHide: true, timeout: 2000,
+        });
+        if (/language_server\.exe/i.test(check)) return candPid;
+      }
+    }
+  } catch {}
+  return 0;
+}
 
 async function discoverLsConnection(force = false) {
   const now = Date.now();
   if (!force && lsConn.base && (now - lsConn.at < 30_000)) {
     return lsConn;
   }
+  if (force) {
+    lsConn = { at: 0, base: '', csrf: '', pid: 0 };
+  }
 
-  // 0) 极速直连通道（环境变量注入，仅需 ~20ms）：App 刚启动或更新自启时秒级挂载
+  // 0) 极速纯本地探活通道（环境变量注入）：只做 TCP 连通 + PID 反查，绝不发 RetrieveUserQuotaSummary
+  //    彻底消除退出/重登期间 800ms 短超时撞死 LS loadCodeAssist singleflight 与满屏 TLS 握手报错
   const envAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '');
   const envCsrf = String(process.env.ANTIGRAVITY_CSRF_TOKEN || '');
   if (envAddr && envCsrf) {
-    for (const proto of ['http', 'https']) {
-      const fastBase = `${proto}://${envAddr}`;
-      const r = await postHttp(fastBase, 'RetrieveUserQuotaSummary', { forceRefresh: false }, envCsrf, 800);
-      if (r && r.ok) {
-        lsConn = { at: Date.now(), base: fastBase, csrf: envCsrf, pid: 0 };
-        log('LS_DISCOVERED', `fast-path base=${fastBase} csrf=...${envCsrf.slice(-6)}`);
-        return lsConn;
-      }
+    const tcpOk = await probeTcpAlive(envAddr, 800);
+    if (tcpOk) {
+      const mPort = envAddr.match(/:(\d+)$/);
+      const fastPid = mPort ? resolveLsPidByPort(mPort[1]) : 0;
+      const fastBase = `http://${envAddr}`;
+      lsConn = { at: Date.now(), base: fastBase, csrf: envCsrf, pid: fastPid };
+      log('LS_DISCOVERED', `fast-path-tcp base=${fastBase} pid=${fastPid} csrf=...${envCsrf.slice(-6)}`);
+      return lsConn;
     }
+  }
+
+  // 未登录或刚登录 5s 缓冲期内，严禁并发扫描端口向 LS 轰炸上游配额 RPC
+  if (credAbsent || Date.now() < lsLoggedOutUntil || Date.now() < loginSettleUntil) {
+    return null;
   }
 
   let pid = null;
@@ -353,20 +471,16 @@ async function discoverLsConnection(force = false) {
   const envPort = Number(envAddr.split(':').pop());
   if (envPort > 0 && !ports.includes(envPort)) ports.unshift(envPort);
 
-  // 3) 并发快速探测候选端口（限制最多探测前 8 个候选，防止阻塞主循环）
-  const candidates = ports.slice(0, 8);
+  // 3) 仅探测 127.0.0.1 HTTP 端口（超时放宽到 10s，严禁短超时打断 LS 上游 singleflight）
+  const candidates = ports.slice(0, 6);
   const tasks = [];
   for (const port of candidates) {
-    for (const host of ['127.0.0.1', 'localhost']) {
-      for (const proto of ['http', 'https']) {
-        const base = `${proto}://${host}:${port}`;
-        tasks.push(
-          postHttp(base, 'RetrieveUserQuotaSummary', { forceRefresh: false }, csrf, 1000)
-            .then(res => (res.ok ? { base, csrf, pid } : null))
-            .catch(() => null)
-        );
-      }
-    }
+    const base = `http://127.0.0.1:${port}`;
+    tasks.push(
+      postHttp(base, 'RetrieveUserQuotaSummary', { forceRefresh: false }, csrf, 10000)
+        .then(res => ((isValidRpcResponse('RetrieveUserQuotaSummary', res) || res.unauthenticated) ? { base, csrf, pid } : null))
+        .catch(() => null)
+    );
   }
 
   try {
@@ -382,9 +496,7 @@ async function discoverLsConnection(force = false) {
   return lsConn.base ? lsConn : null;
 }
 
-let lastRpcError = { code: 0, text: '', at: 0 };
-
-function postHttp(base, method, body, csrf, timeout = 4000) {
+function postHttp(base, method, body, csrf, timeout = 10000) {
   let payload;
   try { payload = JSON.stringify(body || {}); } catch { return Promise.resolve({ ok: false }); }
   return new Promise(resolve => {
@@ -407,9 +519,12 @@ function postHttp(base, method, body, csrf, timeout = 4000) {
       res.on('data', c => { n += c.length; if (n > 32e6) { req.destroy(); return fin({ ok: false, status: res.statusCode }); } text += c; });
       res.on('end', () => {
         if (res.statusCode !== 200) {
-          if (res.statusCode === 429) lastRpcError = { code: 429, text: '请求限流 (429)', at: Date.now() };
-          else if (res.statusCode === 401) lastRpcError = { code: 401, text: '鉴权失效 (401)', at: Date.now() };
-          return fin({ ok: false, status: res.statusCode });
+          const unauth = isUnauthResponse(res.statusCode, text);
+          if (!unauth) {
+            if (res.statusCode === 429) lastRpcError = { code: 429, text: '请求限流 (429)', at: Date.now() };
+            else if (res.statusCode === 401) lastRpcError = { code: 401, text: '鉴权失效 (401)', at: Date.now() };
+          }
+          return fin({ ok: false, status: res.statusCode, body: text.slice(0, 512), unauthenticated: unauth });
         }
         lastRpcError = { code: 0, text: '', at: 0 };
         try { fin({ ok: true, data: JSON.parse(text) }); } catch { fin({ ok: false, status: 200, parseErr: true }); }
@@ -421,35 +536,61 @@ function postHttp(base, method, body, csrf, timeout = 4000) {
   });
 }
 
-let lsFailureCount = 0;
-
-async function rpc(method, body, timeout = 4000) {
+async function rpc(method, body, timeout = 10000) {
   let conn = await discoverLsConnection();
   if (conn && conn.base) {
     const res = await postHttp(conn.base, method, body, conn.csrf, timeout);
-    if (res.ok) {
+    if (isValidRpcResponse(method, res)) {
       lsFailureCount = 0;
       return res.data;
     }
-    if (res.status === 401 || res.err || res.timeout) {
-      // 鉴权失败或连接断开（例如切号后 LS 重启），强制重新探测
+    if (res.unauthenticated) {
+      // LS 正常响应“当前未登录”：LS 存活且健康，严禁重扫端口或触发 LS_LOST_AUTO_EXIT，静默让路给登录流程
+      lsFailureCount = 0;
+      if (IS_WIN) credAbsent = true;
+      lsLoggedOutUntil = Date.now() + 5000;
+      if (!SW.switching) {
+        SW.activeEmail = '';
+        S.q = { d: null, at: 0 };
+      }
+      if (Date.now() - lastUnauthLogAt > 15000) {
+        lastUnauthLogAt = Date.now();
+        log('LS_UNAUTHENTICATED', 'host signed out; pausing quota RPC to avoid colliding with OAuth loadCodeAssist');
+      }
+      return null;
+    }
+    if (res.ok || res.status === 401 || res.err || res.timeout) {
+      // 鉴权失败、连接断开或返回非预期载荷（例如端口被其他进程复用），强制重新探测
       conn = await discoverLsConnection(true);
       if (conn && conn.base) {
         const retryRes = await postHttp(conn.base, method, body, conn.csrf, timeout);
-        if (retryRes.ok) {
+        if (isValidRpcResponse(method, retryRes)) {
           lsFailureCount = 0;
           return retryRes.data;
         }
+        if (retryRes.unauthenticated) {
+          lsFailureCount = 0;
+          if (IS_WIN) credAbsent = true;
+          lsLoggedOutUntil = Date.now() + 5000;
+          return null;
+        }
       }
     }
+  }
+  if (credAbsent || Date.now() < lsLoggedOutUntil || Date.now() < loginSettleUntil) {
+    lsFailureCount = 0;
+    return null;
+  }
+  if (Date.now() - BOOT_AT < LS_BOOT_GRACE_MS) {
+    // 启动/切号拉起新 LS 的前 25 秒属于握手宽限期，不累计失联次数，避免刚启动即自杀震荡
+    lsFailureCount = 0;
+    return null;
   }
   lsFailureCount++;
   // 如果与 Language Server 连续失联超过 6 次（约 15~20 秒），说明 LS 已重启或被更换，自身作为旧侧载已无法获得新 Token
   // 主动解除单例锁并优雅退出，让宿主拉起的新侧载（带有最新 CSRF Token 与端口）接管
   if (lsFailureCount >= 6) {
-    log('LS_LOST_AUTO_EXIT', `consecutive failures=${lsFailureCount}; yielding lock for fresh host sidecar`);
-    try { unlinkSync(LOCK_FILE); } catch {}
-    process.exit(0);
+    yieldLockAndExit('LS_LOST_AUTO_EXIT', `consecutive failures=${lsFailureCount}; yielding lock for fresh host sidecar`);
   }
   return null;
 }
@@ -489,14 +630,18 @@ function formatResetTime(iso) {
 
 async function quota(model = '', force = false) {
   const now = Date.now();
+  // 未登录 / 登录过渡 / 新账号刚写入 5s 缓冲期内，不发起配额 RPC，绝不与官方 loadCodeAssist singleflight 冲突
+  if (credAbsent || now < lsLoggedOutUntil || now < loginSettleUntil) {
+    return { h5: null, wk: null };
+  }
   // 缓存 8 秒（模型改变或显式触发强刷时立即刷新）
   if (!force && S.q.d && now - S.q.at < 8000 && S.q.model === model) return S.q.d;
 
   // 定期带 forceRefresh: true 向上游 Google 查询最新配额，避免 LS 返回内部陈旧快照
   const shouldForce = force || !S.q.at || (now - S.q.at >= 8000);
-  const r = await rpc('RetrieveUserQuotaSummary', { forceRefresh: shouldForce }, 5000);
-  const p = r && r.response !== undefined ? r.response : r;
-  if (!p || typeof p !== 'object') return S.q.d || { h5: null, wk: null };
+  const r = await rpc('RetrieveUserQuotaSummary', { forceRefresh: shouldForce }, 10000);
+  if (!isValidQuotaPayload(r)) return S.q.d || { h5: null, wk: null };
+  const p = r.response !== undefined ? r.response : r;
 
   const groups = Array.isArray(p.groups) ? p.groups : [];
   let buckets = [];
@@ -867,21 +1012,22 @@ async function tick() {
     const forceQuota = (wasGenerating && !st.isGenerating) || turnsChanged;
     if (forceQuota) S.q.at = 0;
 
+    // 先同步真实 Windows 凭据状态：退登立刻让出登录通道，重登新号立刻对齐账号并给官方 5s 校验缓冲
+    if (!SW.switching) {
+      syncActiveCredentialSnapshot(hasAppStorageAccountChanged());
+    }
+
     let q = { h5: null, wk: null };
     try { q = (await quota(st.model, forceQuota)) || q; } catch {}
 
     let errorNotice = null;
-    const ignoreRpc = SW.ignoreRpcErrorUntil && Date.now() < SW.ignoreRpcErrorUntil;
+    const ignoreRpc = (Date.now() - BOOT_AT < 10000) || (SW.ignoreRpcErrorUntil && Date.now() < SW.ignoreRpcErrorUntil) || credAbsent || (Date.now() < loginSettleUntil);
     if (!ignoreRpc && lastRpcError.code && (Date.now() - lastRpcError.at < 15000)) {
       errorNotice = { badge: lastRpcError.text, detail: `Language Server: ${lastRpcError.text}` };
     } else if (q && q.h5 === 0) {
       errorNotice = { badge: '5h额度耗尽', detail: '当前模型 5 小时额度已耗尽 (0%)' };
     } else if (q && q.wk === 0) {
       errorNotice = { badge: '周额度耗尽', detail: '当前模型每周额度已耗尽 (0%)' };
-    }
-
-    if (!SW.activeEmail && !SW.switching) {
-      initAccount();
     }
 
     const payload = {
@@ -939,33 +1085,44 @@ async function tick() {
 
     // 上行指令通道（update 返回值带回 pending，单次 eval 完成，无竞态窗口）
     SW.pendingLive = Boolean(st.live);
-    // 上轮遗留的延迟重启：生成已结束，现在执行
+    // 上轮遗留的延迟重启：生成已结束，现在执行并让出单例锁，让宿主拉起的新 sidecar 接管
     if (SW.deferredLsRestart && !SW.pendingLive && !SW.switching) {
       SW.deferredLsRestart = false;
       log('LS_RESTART_DEFERRED_EXEC');
-      try {
-        exec('taskkill /F /IM language_server.exe', { timeout: 8000, windowsHide: true }, () => {});
-        log('LS_RESTARTED', 'deferred kill issued');
-      } catch (e) { log('LS_RESTART_FAIL', e.message); }
+      await restartLsAndYieldLock(SW.activeEmail, 'deferred');
     }
     if (r && r.pendingSwitch) {
       const target = String(r.pendingSwitch);
       log('SWITCH_REQUEST', target);
-      const res = await switchToAccount(target);
+      const res = await switchToAccount(target, async (pre) => {
+        SW.switchResult = { ok: true, email: pre.email || target, error: '', at: Date.now() };
+        try {
+          const immPayload = {
+            ...payload,
+            account: SW.activeEmail || target,
+            accounts: accountsSnapshot(S.q.d || q),
+            switchResult: SW.switchResult,
+            h5: S.q.d ? S.q.d.h5 : q.h5,
+            wk: S.q.d ? S.q.d.wk : q.wk,
+          };
+          await cdp.eval(`window.__AGY_MINIBAR && window.__AGY_MINIBAR.update(${JSON.stringify(immPayload)})`);
+        } catch {}
+      });
       SW.switchResult = { ok: Boolean(res.ok), email: res.email || target, error: res.error || '', at: Date.now() };
       log('SWITCH_RESULT', JSON.stringify(SW.switchResult));
-      // 切换完成后立即主动向前台推送最新账号状态与平滑配额，无需等下一轮 tick 循环
-      try {
-        const immPayload = {
-          ...payload,
-          account: SW.activeEmail || target,
-          accounts: accountsSnapshot(S.q.d || q),
-          switchResult: SW.switchResult,
-          h5: S.q.d ? S.q.d.h5 : q.h5,
-          wk: S.q.d ? S.q.d.wk : q.wk,
-        };
-        await cdp.eval(`window.__AGY_MINIBAR && window.__AGY_MINIBAR.update(${JSON.stringify(immPayload)})`);
-      } catch {}
+      if (!res.ok || res.deferred) {
+        try {
+          const fallbackPayload = {
+            ...payload,
+            account: SW.activeEmail || target,
+            accounts: accountsSnapshot(S.q.d || q),
+            switchResult: SW.switchResult,
+            h5: S.q.d ? S.q.d.h5 : q.h5,
+            wk: S.q.d ? S.q.d.wk : q.wk,
+          };
+          await cdp.eval(`window.__AGY_MINIBAR && window.__AGY_MINIBAR.update(${JSON.stringify(fallbackPayload)})`);
+        } catch {}
+      }
     }
     if (r && r.pendingResetQuotas === true) {
       resetAllQuotasTo100();
@@ -987,13 +1144,18 @@ async function tick() {
     }
     if (r && r.pendingCapture === true) {
       try {
-        const blob = readActiveBlob();
-        const o = blob ? JSON.parse(blob) : null;
-        if (o && o.id_token_email && o.token) {
-          upsertAccount({ email: o.id_token_email, token: o.token, auth_method: o.auth_method, writer_id: o.writer_id });
-          SW.activeEmail = o.id_token_email;
-          SW.captureResult = { ok: true, email: o.id_token_email, at: Date.now() };
-          log('CAPTURED', o.id_token_email);
+        const cred = readCurrentWinCred();
+        if (cred && cred.email && cred.token) {
+          const prev = SW.activeEmail;
+          upsertAccount({ email: cred.email, token: cred.token, auth_method: cred.auth_method, writer_id: cred.writer_id });
+          SW.activeEmail = cred.email;
+          credAbsent = false;
+          lsLoggedOutUntil = 0;
+          loginSettleUntil = 0;
+          S.q = { d: null, at: 0 };
+          syncLocalAccountPointers(cred.email, prev);
+          SW.captureResult = { ok: true, email: cred.email, at: Date.now() };
+          log('CAPTURED', cred.email);
         } else {
           SW.captureResult = { ok: false, error: 'credential incomplete — finish Google sign-in first', at: Date.now() };
         }
@@ -1024,68 +1186,350 @@ async function loop() { for (;;) { await tick(); await new Promise(r => setTimeo
 
 const SW = { activeEmail: '', switching: false, panelApi: 0, lastError: '', pendingLive: false, deferredLsRestart: false };
 
-/** 初始化与自愈：多级容错读取当前账号（解析 blob、PowerShell 直接读取、google_accounts.json 及本地库多重兜底） */
+/** 从 Windows 凭据管理器读取当前真实活跃账号 blob（唯一权威真相；未登录返回 null） */
+function readCurrentWinCred() {
+  try {
+    const raw = readActiveBlob();
+    if (raw && typeof raw === 'string') {
+      const trimmed = raw.trim();
+      const s = trimmed.indexOf('{');
+      const e = trimmed.lastIndexOf('}');
+      if (s !== -1 && e > s) {
+        const o = JSON.parse(trimmed.slice(s, e + 1));
+        if (o && o.id_token_email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(o.id_token_email).trim())) {
+          return {
+            email: String(o.id_token_email).trim(),
+            token: o.token || null,
+            auth_method: o.auth_method || 'consumer',
+            writer_id: o.writer_id || '',
+          };
+        }
+      }
+    }
+  } catch {}
+  try {
+    const em = readActiveEmail();
+    if (em && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(em).trim())) {
+      return { email: String(em).trim(), token: null, auth_method: 'consumer', writer_id: '' };
+    }
+  } catch {}
+  return null;
+}
+
+/** 原子同步本地 ~/.gemini/google_accounts.json 与 active-account.json 到真实活跃账号 */
+function syncLocalAccountPointers(target, prevEmail = '') {
+  const email = String(target || '').trim();
+  if (!email) return;
+  const lower = email.toLowerCase();
+  try {
+    const gaPath = join(homedir(), '.gemini', 'google_accounts.json');
+    let ga = { active: email, old: [] };
+    try { ga = JSON.parse(readFileSync(gaPath, 'utf-8')); } catch {}
+    const prev = String(prevEmail || ga.active || '').trim();
+    const old = Array.isArray(ga.old) ? ga.old.filter(e => String(e || '').toLowerCase() !== lower) : [];
+    if (prev && prev.toLowerCase() !== lower && !old.some(e => String(e || '').toLowerCase() === prev.toLowerCase())) {
+      old.push(prev);
+    }
+    if (String(ga.active || '').toLowerCase() !== lower || JSON.stringify(ga.old || []) !== JSON.stringify(old)) {
+      ga.active = email;
+      ga.old = old;
+      const tmp = `${gaPath}.tmp.${process.pid}`;
+      writeFileSync(tmp, JSON.stringify(ga, null, 2), 'utf-8');
+      renameSync(tmp, gaPath);
+    }
+  } catch {}
+  try {
+    const aaPath = join(homedir(), '.gemini', 'antigravity', 'active-account.json');
+    const tmp = `${aaPath}.tmp.${process.pid}`;
+    writeFileSync(tmp, JSON.stringify({ email, updatedAt: Date.now() }), 'utf-8');
+    renameSync(tmp, aaPath);
+  } catch {}
+}
+
+function getAppStoragePath() {
+  if (IS_WIN) {
+    const appData = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
+    return join(appData, 'Antigravity', 'app_storage.json');
+  }
+  if (process.platform === 'darwin') {
+    return join(homedir(), 'Library', 'Application Support', 'Antigravity', 'app_storage.json');
+  }
+  const xdg = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  return join(xdg, 'Antigravity', 'app_storage.json');
+}
+
+function readAppStorageUsername() {
+  try {
+    const data = JSON.parse(readFileSync(getAppStoragePath(), 'utf-8'));
+    const u = String((data && data['agy.onboarding.lastLoginUsername']) || '').trim();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(u) ? u : '';
+  } catch {
+    return '';
+  }
+}
+
+/** 0ms 轻量检查宿主 app_storage.json 是否变动且用户名偏离当前内存态 */
+function hasAppStorageAccountChanged() {
+  try {
+    const p = getAppStoragePath();
+    const st = statSync(p);
+    if (st.mtimeMs === lastAppStorageMtime) return false;
+    lastAppStorageMtime = st.mtimeMs;
+    const u = readAppStorageUsername().toLowerCase();
+    if (u && u !== String(SW.activeEmail || '').toLowerCase()) return true;
+    if (!u && SW.activeEmail) return true;
+  } catch {}
+  return false;
+}
+
+/** 初始化：Windows 以系统凭据为唯一真相（退登空凭据时不冒充旧号）；非 Windows 兼容读宿主/指针文件 */
 function initAccount() {
   if (SW.switching) return;
   try {
-    // 1. 优先尝试解析 active blob 获得完整凭据
-    try {
-      const blob = readActiveBlob();
-      if (blob && typeof blob === 'string') {
-        const trimmed = blob.trim();
-        const jsonStart = trimmed.indexOf('{');
-        const jsonEnd = trimmed.lastIndexOf('}');
-        if (jsonStart !== -1 && jsonEnd !== -1 && jsonEnd > jsonStart) {
-          const o = JSON.parse(trimmed.slice(jsonStart, jsonEnd + 1));
-          if (o && o.id_token_email) {
-            SW.activeEmail = o.id_token_email;
-            if (o.token) {
-              upsertAccount({ email: o.id_token_email, token: o.token, auth_method: o.auth_method, writer_id: o.writer_id });
-              log('ACCOUNT_BACKED_UP', SW.activeEmail);
-            }
-            return;
-          }
+    if (!IS_WIN) {
+      const fromStorage = readAppStorageUsername();
+      if (fromStorage) {
+        SW.activeEmail = fromStorage;
+        return;
+      }
+      try {
+        const ga = JSON.parse(readFileSync(join(homedir(), '.gemini', 'google_accounts.json'), 'utf-8'));
+        if (ga && ga.active && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ga.active.trim())) {
+          SW.activeEmail = ga.active.trim();
         }
-      }
-    } catch (_) {}
+      } catch {}
+      return;
+    }
 
-    // 2. 降级：直接通过 PowerShell 读 email 模式
-    try {
-      const em = readActiveEmail();
-      if (em && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em.trim())) {
-        SW.activeEmail = em.trim();
+    const cred = readCurrentWinCred();
+    lastCredPollAt = Date.now();
+    if (cred && cred.email) {
+      const prev = SW.activeEmail;
+      SW.activeEmail = cred.email;
+      credAbsent = false;
+      credNullStreak = 0;
+      if (cred.token) {
+        upsertAccount({ email: cred.email, token: cred.token, auth_method: cred.auth_method, writer_id: cred.writer_id });
+        log('ACCOUNT_BACKED_UP', SW.activeEmail);
+      } else {
         log('ACCOUNT_RECOVERED_PS', SW.activeEmail);
-        return;
       }
-    } catch (_) {}
-
-    // 3. 降级：读 .gemini/google_accounts.json 中的 active 字段
-    try {
-      const gaPath = join(homedir(), '.gemini', 'google_accounts.json');
-      const ga = JSON.parse(readFileSync(gaPath, 'utf-8'));
-      if (ga && ga.active && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ga.active.trim())) {
-        SW.activeEmail = ga.active.trim();
-        log('ACCOUNT_RECOVERED_GA', SW.activeEmail);
-        return;
-      }
-    } catch (_) {}
-
-    // 4. 降级：读本地凭据库中的第一个可用账号
-    try {
-      const lib = loadLibrary();
-      if (lib && Array.isArray(lib.accounts) && lib.accounts.length > 0) {
-        SW.activeEmail = lib.accounts[0].email;
-        log('ACCOUNT_RECOVERED_LIB', SW.activeEmail);
-        return;
-      }
-    } catch (_) {}
+      syncLocalAccountPointers(cred.email, prev);
+      return;
+    }
+    // 凭据为空代表宿主确实处于退出登录状态：如实置空并开启静默，避免打扰即将发生的重新授权
+    SW.activeEmail = '';
+    credAbsent = true;
+    credNullStreak = 2;
+    S.q = { d: null, at: 0 };
+    log('ACCOUNT_SIGNED_OUT', 'no gemini:antigravity credential; waiting for OAuth sign-in');
   } catch (e) {
     log('ACCOUNT_INIT_FAIL', e.message);
   }
 }
 
-/** 热切换核心：写凭据 blob → 让宿主重新读账号 */
-async function switchToAccount(email) {
+/** 实时跟随宿主真实登录态：退登立刻静默让路、重登新号立刻同步账号与指针并给官方 5s loadCodeAssist 缓冲 */
+function syncActiveCredentialSnapshot(force = false) {
+  if (SW.switching) return;
+  const now = Date.now();
+  if (!IS_WIN) {
+    if (!force && (now - lastCredPollAt < 20000)) return;
+    lastCredPollAt = now;
+    const u = readAppStorageUsername();
+    if (u && u.toLowerCase() !== String(SW.activeEmail || '').toLowerCase()) {
+      const prev = SW.activeEmail;
+      SW.activeEmail = u;
+      loginSettleUntil = now + 5000;
+      S.q = { d: null, at: 0 };
+      syncLocalAccountPointers(u, prev);
+      log('ACCOUNT_SYNCED_STORAGE', `${prev || 'none'} -> ${u}`);
+    }
+    return;
+  }
+
+  const pollInterval = (credAbsent || !SW.activeEmail || credNullStreak > 0) ? 3000 : 20000;
+  if (!force && (now - lastCredPollAt < pollInterval)) return;
+  lastCredPollAt = now;
+  try {
+    const cred = readCurrentWinCred();
+    if (!cred || !cred.email) {
+      credNullStreak++;
+      // 首次从“已登录”读空时允许 1 次防抖复核（避开 PowerShell 偶发抖动）；连续 2 次或已处于退登态立刻静默让路
+      if (!credAbsent && SW.activeEmail && !force && credNullStreak < 2) {
+        return;
+      }
+      if (!credAbsent || SW.activeEmail) {
+        log('CRED_SIGNED_OUT', `prev=${SW.activeEmail || 'none'}; pausing quota RPC`);
+      }
+      credAbsent = true;
+      lsLoggedOutUntil = now + 5000;
+      SW.activeEmail = '';
+      S.q = { d: null, at: 0 };
+      return;
+    }
+
+    credNullStreak = 0;
+    const prev = String(SW.activeEmail || '');
+    const emailChanged = prev.toLowerCase() !== cred.email.toLowerCase();
+    const justSignedIn = credAbsent || !prev || emailChanged;
+
+    if (justSignedIn) {
+      SW.activeEmail = cred.email;
+      credAbsent = false;
+      lsLoggedOutUntil = 0;
+      // 刚完成 OAuth 写凭据：给 LS 官方 loadCodeAssist/validated 留出 5 秒独占窗口再拉配额
+      loginSettleUntil = now + 5000;
+      S.q = { d: null, at: 0 };
+      if (cred.token) {
+        upsertAccount({ email: cred.email, token: cred.token, auth_method: cred.auth_method, writer_id: cred.writer_id });
+      }
+      syncLocalAccountPointers(cred.email, prev);
+      lastCredSyncAt = now;
+      log('CRED_ACCOUNT_CHANGED', `${prev || 'signed-out'} -> ${cred.email} (5s settle grace)`);
+      return;
+    }
+
+    // 同账号常规运行：每 120 秒节流回写最新刷新的 access_token
+    if (cred.token && (now - lastCredSyncAt >= 120000)) {
+      lastCredSyncAt = now;
+      const existing = getAccount(cred.email);
+      if (!existing || JSON.stringify(existing.token || null) !== JSON.stringify(cred.token)) {
+        upsertAccount({ email: cred.email, token: cred.token, auth_method: cred.auth_method, writer_id: cred.writer_id });
+        log('CRED_SYNC_REFRESHED', cred.email);
+      }
+    }
+  } catch { /* 后台同步失败不影响主流程 */ }
+}
+
+/** 对齐宿主 app_storage.json 的最近登录用户名，减少新版客户端切号后的 UI/引导回跳 */
+function syncAppStorageUsername(target) {
+  try {
+    const appStoragePath = getAppStoragePath();
+    const raw = readFileSync(appStoragePath, 'utf-8');
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    if (String(data['agy.onboarding.lastLoginUsername'] || '').toLowerCase() === target.toLowerCase()) return;
+    data['agy.onboarding.lastLoginUsername'] = target;
+    const tmpPath = `${appStoragePath}.tmp.${process.pid}`;
+    writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+    renameSync(tmpPath, appStoragePath);
+    log('APP_STORAGE_ALIGNED', target);
+  } catch { /* 文件不存在或读写受阻时不阻塞切号 */ }
+}
+
+/** 写入目标账号的活跃凭据 blob（CredWriteW） */
+function writeAccountCredBlob(target, acc) {
+  const blobJson = JSON.stringify({
+    token: acc.token,
+    auth_method: acc.auth_method || 'consumer',
+    id_token_email: target,
+    writer_id: acc.writer_id || '',
+  });
+  const blobDir = LIB_DIR_TEMP();
+  mkdirSync(blobDir, { recursive: true });
+  const blobFile = join(blobDir, `pending-cred-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
+  writeFileSync(blobFile, blobJson, 'utf-8');
+  try {
+    writeActiveBlobFile(blobFile);
+  } finally {
+    try { unlinkSync(blobFile); } catch { /* 清理失败不影响 */ }
+  }
+}
+
+/** 切号平滑：绝不置空 S.q.d 为 null，优先继承目标账号历史快照 */
+function smoothQuotaForAccount(target) {
+  if (!target) return;
+  const targetCached = liveQuotaRecord(target);
+  if (targetCached && typeof targetCached.h5 === 'number' && typeof targetCached.wk === 'number') {
+    S.q.d = { h5: targetCached.h5, wk: targetCached.wk, h5Reset: '—', wkReset: '—' };
+  } else {
+    try {
+      const ideQuotas = ideQuota.readIdeQuotaCache() || {};
+      const iq = ideQuotas[target.toLowerCase()];
+      if (iq && iq.models) {
+        S.q.d = {
+          h5: iq.models['gemini:5h']?.remaining ?? (S.q.d ? S.q.d.h5 : null),
+          wk: iq.models['gemini:weekly']?.remaining ?? (S.q.d ? S.q.d.wk : null),
+          h5Reset: '—',
+          wkReset: '—',
+        };
+      }
+    } catch {}
+  }
+  // 清空时间戳使新 LS 拉起后第一时间拉取最新真实额度，但在此之前 S.q.d 始终保持有效数值
+  S.q.at = 0;
+  S.q.model = '';
+}
+
+/** 精准定位当前窗口所连 language_server.exe 的单个 PID（避免多开窗口误杀）；找不到时返回 0 */
+function resolveCurrentLsPid() {
+  if (lsConn && Number(lsConn.pid) > 0) {
+    try {
+      const check = execSync(`tasklist /FI "PID eq ${Number(lsConn.pid)}" /FO CSV /NH`, {
+        encoding: 'utf8', windowsHide: true, timeout: 2000,
+      });
+      if (/language_server\.exe/i.test(check)) return Number(lsConn.pid);
+    } catch {}
+  }
+  const base = String((lsConn && lsConn.base) || '');
+  const mPort = base.match(/:(\d+)(?:\/|$)/);
+  if (mPort) {
+    const p = resolveLsPidByPort(mPort[1]);
+    if (p > 0) return p;
+  }
+  const envAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '');
+  const mEnv = envAddr.match(/:(\d+)$/);
+  if (mEnv) {
+    const p = resolveLsPidByPort(mEnv[1]);
+    if (p > 0) return p;
+  }
+  return 0;
+}
+
+/** 重启当前 language_server 进程并释放单例锁，让宿主新拉起、携带新 CSRF Token 的 sidecar 接管 */
+async function restartLsAndYieldLock(target, mode = 'immediate') {
+  // 切号重启 LS 期间抑制 8 秒内的 RPC 瞬态错误提示，防界面闪报红标
+  SW.ignoreRpcErrorUntil = Date.now() + 8000;
+  try {
+    const killed = [];
+    const targetPid = resolveCurrentLsPid();
+    if (targetPid > 0) {
+      try { process.kill(targetPid); killed.push(targetPid); } catch { /* 可能已退出 */ }
+    } else {
+      // 仅在无法确认单窗口 LS PID 时才兜底全量清理
+      const procs = await new Promise((resolve) => {
+        exec('tasklist /FI "IMAGENAME eq language_server.exe" /FO CSV /NH',
+          { encoding: 'utf8', timeout: 8000, windowsHide: true },
+          (err, stdout) => resolve(err ? '' : String(stdout || '')));
+      });
+      for (const line of procs.split(/\r?\n/)) {
+        const m = line.match(/"language_server\.exe","(\d+)"/);
+        if (m) {
+          const lpid = Number(m[1]);
+          try { process.kill(lpid); killed.push(lpid); } catch { /* 可能已退出 */ }
+        }
+      }
+    }
+    log('LS_RESTARTED', `${mode} scope=${targetPid > 0 ? 'single' : 'fallback_all'} killed=[${killed.join(',')}] -> host will respawn`);
+    // 补写一次凭据（best-effort）：覆盖"写凭据→杀子进程"窗口内旧 LS 的回写
+    if (target) {
+      try {
+        const acc2 = getAccount(target);
+        if (acc2 && acc2.token) {
+          writeAccountCredBlob(target, acc2);
+          log('CRED_RE_ASSERT', target);
+        }
+      } catch (e) { log('CRED_RE_ASSERT_FAIL', e.message); }
+    }
+    smoothQuotaForAccount(target);
+    log('SWITCH_YIELD_LOCK', `credential swapped to ${target || 'target'} (${mode}); exiting to let fresh host sidecar take over with new CSRF token`);
+    try { unlinkSync(LOCK_FILE); } catch {}
+    setTimeout(() => { process.exit(0); }, 1500);
+  } catch (e) { log('LS_RESTART_FAIL', e.message); }
+}
+
+/** 热切换核心：写凭据 blob → 推前沿快照 → 最后精准重启 LS 并让锁 */
+async function switchToAccount(email, onBeforeLsRestart = null) {
   if (SW.switching) return { ok: false, error: 'switch in progress' };
   // 输入校验：必须是合法邮箱格式，防注入/误触
   const target = String(email || '').trim().toLowerCase();
@@ -1111,21 +1555,7 @@ async function switchToAccount(email) {
     if (!acc || !acc.token) return { ok: false, error: 'no token for ' + target + ' — need OAuth login first' };
 
     // 3) 写凭据 blob（CredWriteW）——动态临时文件名防竞争
-    const blobJson = JSON.stringify({
-      token: acc.token,
-      auth_method: acc.auth_method || 'consumer',
-      id_token_email: target,
-      writer_id: acc.writer_id || '',
-    });
-    const blobDir = LIB_DIR_TEMP();
-    mkdirSync(blobDir, { recursive: true });
-    const blobFile = join(blobDir, `pending-cred-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
-    writeFileSync(blobFile, blobJson, 'utf-8');
-    try {
-      writeActiveBlobFile(blobFile);
-    } finally {
-      try { unlinkSync(blobFile); } catch { /* 清理失败不影响 */ }
-    }
+    writeAccountCredBlob(target, acc);
     log('CRED_SWAPPED', target);
 
     // 4) 同步 ~/.gemini/google_accounts.json 的 active 指针
@@ -1141,88 +1571,28 @@ async function switchToAccount(email) {
       writeFileSync(gaPath, JSON.stringify(ga, null, 2), 'utf-8');
     } catch (e) { log('GA_POINTER_FAIL', e.message); }
 
-    // 5) 同步 active-account.json
+    // 5) 同步 active-account.json 与宿主 app_storage.json 的 lastLoginUsername
     try {
       writeFileSync(join(homedir(), '.gemini', 'antigravity', 'active-account.json'),
         JSON.stringify({ email: target, updatedAt: Date.now() }), 'utf-8');
     } catch { /* 非关键 */ }
+    syncAppStorageUsername(target);
 
-    // 6) 重启 language_server 进程：LS 启动时从凭据管理器读 token，
-    //    不重启则内存中仍是旧账号（UI 显示不会变）。宿主会自动拉起新 LS。
-    //    若当前会话正在生成回复（transcript 20 秒内有写入），延迟到生成结束后
-    //    下一轮 tick 再重启，避免打断输出。
+    // 6) 先对齐内存态与平滑配额，再通知前台更新，最后重启当前窗口 language_server
+    SW.activeEmail = target;
+    credAbsent = false;
+    lsLoggedOutUntil = 0;
+    loginSettleUntil = 0;
+    smoothQuotaForAccount(target);
     if (SW.pendingLive) {
       log('LS_RESTART_DEFERRED', 'generation in progress; will retry next tick');
       SW.deferredLsRestart = true;
-      SW.activeEmail = target;
       return { ok: true, email: target, deferred: true, note: 'credential swapped; LS restart deferred until generation completes' };
     }
-    // 切号重启 LS 期间抑制 8 秒内的 RPC 瞬态错误提示，防界面闪报红标
-    SW.ignoreRpcErrorUntil = Date.now() + 8000;
-    try {
-      const killed = [];
-      const procs = await new Promise((resolve) => {
-        exec('tasklist /FI "IMAGENAME eq language_server.exe" /FO CSV /NH',
-          { encoding: 'utf8', timeout: 8000, windowsHide: true },
-          (err, stdout) => resolve(err ? [] : String(stdout || '')));
-      });
-      for (const line of procs.split(/\r?\n/)) {
-        const m = line.match(/"language_server\.exe","(\d+)"/);
-        if (m) {
-          const lpid = Number(m[1]);
-          try { process.kill(lpid); killed.push(lpid); } catch { /* 可能已退出 */ }
-        }
-      }
-      log('LS_RESTARTED', `killed=[${killed.join(',')}] -> host will respawn`);
-      // 补写一次凭据（best-effort，借鉴 Antigravity-Manager）：旧 LS 被杀前可能
-      // 把旧 token 回写进凭据管理器，这次写入覆盖"写凭据→杀子进程"窗口内的回写，
-      // 确保宿主约 2 秒后拉起的新 LS 读到的一定是目标账号凭据。
-      try {
-        const acc2 = getAccount(target);
-        if (acc2 && acc2.token) {
-          const blobJson2 = JSON.stringify({
-            token: acc2.token,
-            auth_method: acc2.auth_method || 'consumer',
-            id_token_email: target,
-            writer_id: acc2.writer_id || '',
-          });
-          const blobDir2 = LIB_DIR_TEMP();
-          mkdirSync(blobDir2, { recursive: true });
-          const blobFile2 = join(blobDir2, `pending-cred-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
-          writeFileSync(blobFile2, blobJson2, 'utf-8');
-          writeActiveBlobFile(blobFile2);
-          try { unlinkSync(blobFile2); } catch {}
-          log('CRED_RE_ASSERT', target);
-        }
-      } catch (e) { log('CRED_RE_ASSERT_FAIL', e.message); }
-
-      // 额度平滑：绝不置空 S.q.d 为 null！优先继承目标账号的历史快照，无快照则保留现有额度
-      const targetCached = liveQuotaRecord(target);
-      if (targetCached && typeof targetCached.h5 === 'number' && typeof targetCached.wk === 'number') {
-        S.q.d = { h5: targetCached.h5, wk: targetCached.wk, h5Reset: '—', wkReset: '—' };
-      } else {
-        try {
-          const ideQuotas = ideQuota.readIdeQuotaCache() || {};
-          const iq = ideQuotas[target.toLowerCase()];
-          if (iq && iq.models) {
-            S.q.d = {
-              h5: iq.models['gemini:5h']?.remaining ?? (S.q.d ? S.q.d.h5 : null),
-              wk: iq.models['gemini:weekly']?.remaining ?? (S.q.d ? S.q.d.wk : null),
-              h5Reset: '—',
-              wkReset: '—',
-            };
-          }
-        } catch {}
-      }
-      // 清空时间戳使新 LS 拉起后第一时间拉取最新真实额度，但在此之前 S.q.d 始终保持有效数值
-      S.q.at = 0;
-      S.q.model = '';
-      log('SWITCH_YIELD_LOCK', `credential swapped to ${target}; exiting to let fresh host sidecar take over with new CSRF token`);
-      try { unlinkSync(LOCK_FILE); } catch {}
-      setTimeout(() => { process.exit(0); }, 1500);
-    } catch (e) { log('LS_RESTART_FAIL', e.message); }
-
-    SW.activeEmail = target;
+    if (typeof onBeforeLsRestart === 'function') {
+      try { await onBeforeLsRestart({ ok: true, email: target }); } catch {}
+    }
+    await restartLsAndYieldLock(target, 'immediate');
     return { ok: true, email: target, note: 'credential swapped + language_server restarted; new session uses ' + target };
   } catch (e) {
     log('SWITCH_FAIL', e.message);
