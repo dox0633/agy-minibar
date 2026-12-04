@@ -14,8 +14,15 @@ let cached = { at: 0, data: null };
 
 function vscdbPath() {
   const home = homedir();
+  const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming');
+  const xdgConfig = process.env.XDG_CONFIG_HOME || join(home, '.config');
   const cands = [
-    join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'Antigravity IDE', 'User', 'globalStorage', 'state.vscdb'),
+    join(appData, 'Antigravity', 'User', 'globalStorage', 'state.vscdb'),
+    join(appData, 'Antigravity IDE', 'User', 'globalStorage', 'state.vscdb'),
+    join(home, 'Library', 'Application Support', 'Antigravity', 'User', 'globalStorage', 'state.vscdb'),
+    join(home, 'Library', 'Application Support', 'Antigravity IDE', 'User', 'globalStorage', 'state.vscdb'),
+    join(xdgConfig, 'Antigravity', 'User', 'globalStorage', 'state.vscdb'),
+    join(xdgConfig, 'Antigravity IDE', 'User', 'globalStorage', 'state.vscdb'),
     join(home, '.antigravity-ide', 'globalStorage', 'state.vscdb'),
   ];
   for (const p of cands) if (existsSync(p)) return p;

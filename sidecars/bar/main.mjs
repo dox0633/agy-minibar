@@ -4,7 +4,7 @@
  * 不修改 app.asar，不写宿主任何配置。
  */
 
-import { exec, execSync, spawn } from 'node:child_process';
+import { exec, execFile, execSync, spawn } from 'node:child_process';
 import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -17,7 +17,8 @@ import {
   parseTranscriptText, readTranscriptFile, resolveTranscriptFile, safeStat, findAllBrainDirs,
 } from './lib/transcript.mjs';
 import {
-  loadLibrary, upsertAccount, getAccount, readActiveEmail, readActiveBlob, writeActiveBlobFile,
+  loadLibrary, upsertAccount, getAccount, readActiveEmail, readActiveBlob,
+  readActiveEmailAsync, readActiveBlobAsync, writeActiveBlobFile,
 } from './accounts.mjs';
 // IDE 配额桥是 .cjs（node:sqlite 同步），用 createRequire 引入
 import { createRequire } from 'node:module';
@@ -166,6 +167,47 @@ function acquireSingletonLock() {
   return false;
 }
 
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isFinite(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    return Boolean(e && e.code === 'EPERM');
+  }
+}
+
+// Windows 下宿主经 cmd.exe /c "agy-node.cmd ... main.mjs" 拉起 sidecar：
+// process.ppid 是中间层 cmd.exe，需向上解析一层真正的创建者（language_server.exe）PID 防孤儿堆积
+let _creatorPid = -1; // -1=未解析, 0=不存在/已死, >0=已解析创建者PID
+function resolveCreatorPidAsync() {
+  if (_creatorPid !== -1) return Promise.resolve(_creatorPid);
+  if (!IS_WIN || !process.ppid) {
+    _creatorPid = process.ppid || 0;
+    return Promise.resolve(_creatorPid);
+  }
+  return new Promise(resolve => {
+    execFile(
+      'powershell.exe',
+      [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${Number(process.ppid)}" -ErrorAction SilentlyContinue; if ($p -and $p.Name -ieq 'cmd.exe') { $p.ParentProcessId } elseif ($p) { $p.ProcessId } else { 0 }`,
+      ],
+      { encoding: 'utf8', timeout: 4000, windowsHide: true },
+      (err, stdout) => {
+        if (err) {
+          resolve(-1);
+          return;
+        }
+        const gp = Number(String(stdout || '').trim());
+        _creatorPid = Number.isFinite(gp) && gp > 0 ? gp : 0;
+        resolve(_creatorPid);
+      }
+    );
+  });
+}
+
 // 待命模式：若同伴持有锁，绝不直接 process.exit(0)（否则 restart_policy: always 会导致死循环狂刷拉起）
 if (!acquireSingletonLock()) {
   log('SINGLETON_STANDBY', `pid=${process.pid} -> standby waiting for lock`);
@@ -173,30 +215,44 @@ if (!acquireSingletonLock()) {
   while (!acquireSingletonLock()) {
     await new Promise(r => setTimeout(r, 5000));
     standbyTicks++;
-    // 每 20 秒纯本地 TCP 探活关联 LS 端口（零 RPC、绝不触发上游 loadCodeAssist）；若所属 LS 已死则退出
-    if (standbyTicks % 4 === 0 && process.env.ANTIGRAVITY_LS_ADDRESS) {
-      try {
-        const alive = await probeTcpAlive(process.env.ANTIGRAVITY_LS_ADDRESS, 800);
-        if (!alive) {
-          log('STANDBY_DEAD_EXIT', `creator LS port closed; exiting pid=${process.pid}`);
-          process.exit(0);
-        }
-      } catch {}
+    // 每 20 秒纯本地探活创建者（优先 TCP 端口探活，无端口时穿透 cmd.exe 检查祖父进程是否存活）
+    if (standbyTicks % 4 === 0) {
+      if (process.env.ANTIGRAVITY_LS_ADDRESS) {
+        try {
+          const alive = await probeTcpAlive(process.env.ANTIGRAVITY_LS_ADDRESS, 800);
+          if (!alive) {
+            log('STANDBY_DEAD_EXIT', `creator LS port closed; exiting pid=${process.pid}`);
+            process.exit(0);
+          }
+        } catch {}
+      } else {
+        try {
+          const cpid = await resolveCreatorPidAsync();
+          if (cpid === 0 || (cpid > 0 && !isPidAlive(cpid))) {
+            log('STANDBY_ORPHAN_EXIT', `creator pid=${cpid} dead and no LS env; exiting pid=${process.pid}`);
+            process.exit(0);
+          }
+        } catch {}
+      }
     }
   }
   log('SINGLETON_PROMOTED', `pid=${process.pid} -> promoted to active`);
 } else {
   log('SINGLETON_ACQUIRE', `pid=${process.pid}`);
 }
-setInterval(() => {
+resolveCreatorPidAsync().catch(() => {});
+setInterval(async () => {
   try { writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, at: Date.now() })); } catch {}
-  // 父进程存活看门狗：父进程若已终止，主动退出杜绝孤儿进程堆积
-  try {
-    if (process.ppid) {
-      process.kill(process.ppid, 0);
-    }
-  } catch (e) {
-    if (e.code === 'ESRCH') {
+  // 父进程 & 穿透 cmd.exe 包装层的真实创建者存活看门狗：杜绝孤儿进程堆积
+  if (process.ppid && !isPidAlive(process.ppid)) {
+    try { unlinkSync(LOCK_FILE); } catch {}
+    process.exit(0);
+  }
+  if (_creatorPid > 0 && _creatorPid !== process.ppid && !isPidAlive(_creatorPid)) {
+    const addr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '');
+    const portStillUp = addr ? await probeTcpAlive(addr, 600) : false;
+    if (!portStillUp) {
+      log('CREATOR_DEAD_EXIT', `creator pid=${_creatorPid} exited; releasing lock pid=${process.pid}`);
       try { unlinkSync(LOCK_FILE); } catch {}
       process.exit(0);
     }
@@ -219,7 +275,7 @@ function srcVer() {
 }
 
 const TICK = 1000;
-const S = { convId: '', last: {}, err: '', q: { d: null, at: 0 }, ts: new Map(), turns: new Map(), logged: 0, panelApi: 0, panelPort: 0 };
+const S = { convId: '', disabled: false, last: {}, err: '', q: { d: null, at: 0 }, ts: new Map(), turns: new Map(), logged: 0, panelApi: 0, panelPort: 0 };
 
 /* 只读文件尾部（保留给需要尾部的场景；stats 已统一走全量） */
 function readTail(file, maxBytes = 262144) {
@@ -237,12 +293,19 @@ function readTail(file, maxBytes = 262144) {
   } catch { return ''; }
 }
 
-/* 轮数 / Token 合计：transcript 是追加写的，按字节偏移增量统计，避免每次全量扫描 */
+/* 轮数 / Token 合计：transcript 是追加写的，按字节偏移增量统计（LRU 保留最近 64 个会话免切标签重扫） */
 function scanIncrement(file) {
   try {
     const st = statSync(file);
     let c = S.turns.get(file);
-    if (!c) { c = { offset: 0, count: 0, tokens: 0 }; S.turns.set(file, c); }
+    if (!c) {
+      if (S.turns.size >= 64) {
+        const oldest = S.turns.keys().next().value;
+        if (oldest !== undefined) S.turns.delete(oldest);
+      }
+      c = { offset: 0, count: 0, tokens: 0 };
+      S.turns.set(file, c);
+    }
     if (st.size < c.offset) { c.offset = 0; c.count = 0; c.tokens = 0; } // 文件被轮转/重写，重计
     if (st.size <= c.offset) return c;
 
@@ -398,20 +461,25 @@ async function discoverLsConnection(force = false) {
   if (!force && lsConn.base && (now - lsConn.at < 30_000)) {
     return lsConn;
   }
+  const prevBase = lsConn.base;
+  const prevPid = Number(lsConn.pid) || 0;
   if (force) {
     lsConn = { at: 0, base: '', csrf: '', pid: 0 };
   }
 
-  // 0) 极速纯本地探活通道（环境变量注入）：只做 TCP 连通 + PID 反查，绝不发 RetrieveUserQuotaSummary
-  //    彻底消除退出/重登期间 800ms 短超时撞死 LS loadCodeAssist singleflight 与满屏 TLS 握手报错
+  // 0) 极速纯本地探活通道（环境变量注入）：只做 TCP 连通 + 存活 PID 内存级复用，绝不发 RetrieveUserQuotaSummary
+  //    彻底消除退出/重登期间 800ms 短超时撞死 LS loadCodeAssist singleflight 与高频 netstat/tasklist 子进程开销
   const envAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '');
   const envCsrf = String(process.env.ANTIGRAVITY_CSRF_TOKEN || '');
   if (envAddr && envCsrf) {
     const tcpOk = await probeTcpAlive(envAddr, 800);
     if (tcpOk) {
-      const mPort = envAddr.match(/:(\d+)$/);
-      const fastPid = mPort ? resolveLsPidByPort(mPort[1]) : 0;
       const fastBase = `http://${envAddr}`;
+      let fastPid = (!force && fastBase === prevBase && prevPid > 0 && isPidAlive(prevPid)) ? prevPid : 0;
+      if (!fastPid) {
+        const mPort = envAddr.match(/:(\d+)$/);
+        fastPid = mPort ? resolveLsPidByPort(mPort[1]) : 0;
+      }
       lsConn = { at: Date.now(), base: fastBase, csrf: envCsrf, pid: fastPid };
       log('LS_DISCOVERED', `fast-path-tcp base=${fastBase} pid=${fastPid} csrf=...${envCsrf.slice(-6)}`);
       return lsConn;
@@ -997,7 +1065,6 @@ async function tick() {
     if (liveConv && liveConv !== S.convId) {
       S.convId = liveConv;
       S.last = {};           // 切换瞬间先丢掉旧会话的展示值，避免闪现别人的数据
-      S.turns.clear();       // 增量计数器按文件路径存，切换后旧会话不再增长，清掉省内存
       log('CONV_SWITCH', liveConv);
     } else if (liveConv) {
       S.convId = liveConv;
@@ -1012,9 +1079,9 @@ async function tick() {
     const forceQuota = (wasGenerating && !st.isGenerating) || turnsChanged;
     if (forceQuota) S.q.at = 0;
 
-    // 先同步真实 Windows 凭据状态：退登立刻让出登录通道，重登新号立刻对齐账号并给官方 5s 校验缓冲
+    // 异步同步真实 Windows 凭据状态（零事件循环阻塞）：退登立刻让出登录通道，重登新号立刻对齐账号并给官方 5s 校验缓冲
     if (!SW.switching) {
-      syncActiveCredentialSnapshot(hasAppStorageAccountChanged());
+      await syncActiveCredentialSnapshot(hasAppStorageAccountChanged());
     }
 
     let q = { h5: null, wk: null };
@@ -1062,24 +1129,41 @@ async function tick() {
       saveLiveQuota(payload.account, payload.h5, payload.wk, q.h5ResetIso, q.wkResetIso);
     }
 
-    const ver = srcVer();
-    // 通信桥：让页面端状态条能调 sidecar API（账号列表 / 切换 / 打开登录）
-    const bridgeCfg = JSON.stringify({
-      base: `http://127.0.0.1:${S.panelPort || 0}`,
-      hasApi: S.panelApi > 0,
-    });
-    // 自愈：每轮无条件清掉旧插件残留（agy-composer-hud-host / __AGY_HUD），
-    // 版本不符时再重建本插件。历史上多份叠加会把输入区撑高导致整页滚动。
-    const pre = `(function(){try{
-      document.querySelectorAll('#agy-composer-hud-host').forEach(function(e){try{e.remove();}catch(_){}});
-      try{ if(window.__AGY_HUD) delete window.__AGY_HUD; }catch(_){}
-      window.__AGY_MINIBAR_BRIDGE = (window.__AGY_MINIBAR && window.__AGY_MINIBAR.__bridge) || window.__AGY_MINIBAR_BRIDGE || null;
-      if(!window.__AGY_MINIBAR||window.__AGY_MINIBAR.ver!==${ver}){
-        document.querySelectorAll('#agy-minibar-host').forEach(function(e){try{e.remove();}catch(_){}});
-        try{delete window.__AGY_MINIBAR;}catch(_){}
+    // 辅助栏点击「停用状态行」时：保持后台遥测与账号同步可用，仅卸载页面状态条且不重复注入
+    if (S.disabled) {
+      if (S.last.mounted) {
+        try {
+          await cdp.eval("window.__AGY_MINIBAR&&typeof window.__AGY_MINIBAR.unmount==='function'&&window.__AGY_MINIBAR.unmount()");
+        } catch {}
       }
-    }catch(_){}})();`;
-    const r = await cdp.eval(`${pre}${src()};window.__AGY_MINIBAR&&window.__AGY_MINIBAR.update(${JSON.stringify(payload)})`);
+      S.last = { ok: true, mounted: false, payload };
+      S.err = '';
+      return;
+    }
+
+    const ver = srcVer();
+    const payloadJson = JSON.stringify(payload);
+    // 按需注入：已挂载且版本一致时仅传 ~1.5KB update(payload)，省掉每秒重传与重编译 52.7KB inject.js；
+    // 页面刷新/新开窗口/版本升级时同一轮内毫秒级自动补发完整源码重挂载。
+    const fastExpr = `(function(){try{
+      document.querySelectorAll('#agy-composer-hud-host').forEach(function(e){try{e.remove();}catch(_){}});
+      try{if(window.__AGY_HUD)delete window.__AGY_HUD;}catch(_){}
+      if(window.__AGY_MINIBAR&&window.__AGY_MINIBAR.ver===${ver}&&typeof window.__AGY_MINIBAR.update==='function'){
+        return window.__AGY_MINIBAR.update(${payloadJson});
+      }
+      return {needInject:true};
+    }catch(_){return {needInject:true};}})()`;
+    let r = await cdp.eval(fastExpr);
+    if (!r || r.needInject) {
+      const pre = `(function(){try{
+        window.__AGY_MINIBAR_BRIDGE = (window.__AGY_MINIBAR && window.__AGY_MINIBAR.__bridge) || window.__AGY_MINIBAR_BRIDGE || null;
+        if(!window.__AGY_MINIBAR||window.__AGY_MINIBAR.ver!==${ver}){
+          document.querySelectorAll('#agy-minibar-host').forEach(function(e){try{e.remove();}catch(_){}});
+          try{delete window.__AGY_MINIBAR;}catch(_){}
+        }
+      }catch(_){}})();`;
+      r = await cdp.eval(`${pre}${src()};window.__AGY_MINIBAR&&window.__AGY_MINIBAR.update(${payloadJson})`);
+    }
 
     if (r && r.convId && r.convId !== S.convId) S.convId = r.convId;
 
@@ -1186,29 +1270,46 @@ async function loop() { for (;;) { await tick(); await new Promise(r => setTimeo
 
 const SW = { activeEmail: '', switching: false, panelApi: 0, lastError: '', pendingLive: false, deferredLsRestart: false };
 
-/** 从 Windows 凭据管理器读取当前真实活跃账号 blob（唯一权威真相；未登录返回 null） */
-function readCurrentWinCred() {
+function parseWinCredRaw(raw) {
+  if (!raw || typeof raw !== 'string') return null;
   try {
-    const raw = readActiveBlob();
-    if (raw && typeof raw === 'string') {
-      const trimmed = raw.trim();
-      const s = trimmed.indexOf('{');
-      const e = trimmed.lastIndexOf('}');
-      if (s !== -1 && e > s) {
-        const o = JSON.parse(trimmed.slice(s, e + 1));
-        if (o && o.id_token_email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(o.id_token_email).trim())) {
-          return {
-            email: String(o.id_token_email).trim(),
-            token: o.token || null,
-            auth_method: o.auth_method || 'consumer',
-            writer_id: o.writer_id || '',
-          };
-        }
+    const trimmed = raw.trim();
+    const s = trimmed.indexOf('{');
+    const e = trimmed.lastIndexOf('}');
+    if (s !== -1 && e > s) {
+      const o = JSON.parse(trimmed.slice(s, e + 1));
+      if (o && o.id_token_email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(o.id_token_email).trim())) {
+        return {
+          email: String(o.id_token_email).trim(),
+          token: o.token || null,
+          auth_method: o.auth_method || 'consumer',
+          writer_id: o.writer_id || '',
+        };
       }
     }
   } catch {}
+  return null;
+}
+
+/** 从 Windows 凭据管理器读取当前真实活跃账号 blob（同步版：供启动初始化与手动抓取使用） */
+function readCurrentWinCred() {
+  const parsed = parseWinCredRaw(readActiveBlob());
+  if (parsed) return parsed;
   try {
     const em = readActiveEmail();
+    if (em && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(em).trim())) {
+      return { email: String(em).trim(), token: null, auth_method: 'consumer', writer_id: '' };
+    }
+  } catch {}
+  return null;
+}
+
+/** 从 Windows 凭据管理器异步读取当前活跃账号 blob（常规轮询专用，不阻塞主事件循环） */
+async function readCurrentWinCredAsync() {
+  const parsed = parseWinCredRaw(await readActiveBlobAsync());
+  if (parsed) return parsed;
+  try {
+    const em = await readActiveEmailAsync();
     if (em && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(em).trim())) {
       return { email: String(em).trim(), token: null, auth_method: 'consumer', writer_id: '' };
     }
@@ -1328,9 +1429,11 @@ function initAccount() {
   }
 }
 
-/** 实时跟随宿主真实登录态：退登立刻静默让路、重登新号立刻同步账号与指针并给官方 5s loadCodeAssist 缓冲 */
-function syncActiveCredentialSnapshot(force = false) {
-  if (SW.switching) return;
+let credSyncInflight = false;
+
+/** 实时异步跟随宿主真实登录态：退登立刻静默让路、重登新号立刻同步账号与指针并给官方 5s loadCodeAssist 缓冲 */
+async function syncActiveCredentialSnapshot(force = false) {
+  if (SW.switching || credSyncInflight) return;
   const now = Date.now();
   if (!IS_WIN) {
     if (!force && (now - lastCredPollAt < 20000)) return;
@@ -1350,8 +1453,12 @@ function syncActiveCredentialSnapshot(force = false) {
   const pollInterval = (credAbsent || !SW.activeEmail || credNullStreak > 0) ? 3000 : 20000;
   if (!force && (now - lastCredPollAt < pollInterval)) return;
   lastCredPollAt = now;
+  credSyncInflight = true;
   try {
-    const cred = readCurrentWinCred();
+    const cred = await readCurrentWinCredAsync();
+    // 异步等待期间若触发了主动切号，丢弃本次旧轮询结果防覆盖
+    if (SW.switching) return;
+    const finNow = Date.now();
     if (!cred || !cred.email) {
       credNullStreak++;
       // 首次从“已登录”读空时允许 1 次防抖复核（避开 PowerShell 偶发抖动）；连续 2 次或已处于退登态立刻静默让路
@@ -1362,7 +1469,7 @@ function syncActiveCredentialSnapshot(force = false) {
         log('CRED_SIGNED_OUT', `prev=${SW.activeEmail || 'none'}; pausing quota RPC`);
       }
       credAbsent = true;
-      lsLoggedOutUntil = now + 5000;
+      lsLoggedOutUntil = finNow + 5000;
       SW.activeEmail = '';
       S.q = { d: null, at: 0 };
       return;
@@ -1378,20 +1485,20 @@ function syncActiveCredentialSnapshot(force = false) {
       credAbsent = false;
       lsLoggedOutUntil = 0;
       // 刚完成 OAuth 写凭据：给 LS 官方 loadCodeAssist/validated 留出 5 秒独占窗口再拉配额
-      loginSettleUntil = now + 5000;
+      loginSettleUntil = finNow + 5000;
       S.q = { d: null, at: 0 };
       if (cred.token) {
         upsertAccount({ email: cred.email, token: cred.token, auth_method: cred.auth_method, writer_id: cred.writer_id });
       }
       syncLocalAccountPointers(cred.email, prev);
-      lastCredSyncAt = now;
+      lastCredSyncAt = finNow;
       log('CRED_ACCOUNT_CHANGED', `${prev || 'signed-out'} -> ${cred.email} (5s settle grace)`);
       return;
     }
 
     // 同账号常规运行：每 120 秒节流回写最新刷新的 access_token
-    if (cred.token && (now - lastCredSyncAt >= 120000)) {
-      lastCredSyncAt = now;
+    if (cred.token && (finNow - lastCredSyncAt >= 120000)) {
+      lastCredSyncAt = finNow;
       const existing = getAccount(cred.email);
       if (!existing || JSON.stringify(existing.token || null) !== JSON.stringify(cred.token)) {
         upsertAccount({ email: cred.email, token: cred.token, auth_method: cred.auth_method, writer_id: cred.writer_id });
@@ -1399,6 +1506,7 @@ function syncActiveCredentialSnapshot(force = false) {
       }
     }
   } catch { /* 后台同步失败不影响主流程 */ }
+  finally { credSyncInflight = false; }
 }
 
 /** 对齐宿主 app_storage.json 的最近登录用户名，减少新版客户端切号后的 UI/引导回跳 */
@@ -1650,11 +1758,21 @@ async function serve() {
     const app = new App();
     app.page('/', () => new Res(PAGE, { contentType: 'text/html; charset=utf-8', headers: { 'Cache-Control': 'no-store' } }));
     app.api('/api/status', () => ({
-      mounted: !!S.last.mounted, disabled: false, convId: S.convId,
+      mounted: !!S.last.mounted, disabled: !!S.disabled, convId: S.convId,
       payload: S.last.payload || null, error: S.err || null,
       account: SW.activeEmail, switching: SW.switching,
     }), 'GET');
-    app.api('/api/toggle', () => { S.convId = ''; return { ok: true }; }, 'POST');
+    app.api('/api/toggle', async () => {
+      S.disabled = !S.disabled;
+      if (S.disabled && cdp && !cdp.dead) {
+        try {
+          await cdp.eval("window.__AGY_MINIBAR&&typeof window.__AGY_MINIBAR.unmount==='function'&&window.__AGY_MINIBAR.unmount()");
+        } catch {}
+        S.last.mounted = false;
+      }
+      log('BAR_TOGGLE', `disabled=${S.disabled}`);
+      return { ok: true, disabled: S.disabled };
+    }, 'POST');
     // 账号列表与切换主通道走 payload/pending（免 fetch）；HTTP API 保留给辅助栏调试用
     app.api('/api/accounts', () => ({
       active: SW.activeEmail,

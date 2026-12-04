@@ -15,6 +15,24 @@
 
 
 
+## [1.9.3] - 2026-12-04
+
+### 全链路性能减负、异步非阻塞凭据轮询、按需 CDP 注入与 Windows 防孤儿进程加固
+
+- **Windows 凭据后台轮询异步化与零冗余写盘（消除 300~1000ms 主线程阻塞）**：
+  - `accounts.mjs` 首次探测并缓存 `pwsh / powershell.exe` 可执行路径，且仅当 `credswap.ps1` 缺失或内容变更时才原子写盘；新增 `readActiveBlobAsync()` / `readActiveEmailAsync()` 异步通道。
+  - `main.mjs` 常规凭据同步 `syncActiveCredentialSnapshot()` 改为异步非阻塞执行（带防重入与切号期防旧快照覆盖保护），彻底消除每 20s 同步拉起 PowerShell 导致的 CDP 渲染循环抖动。
+- **按需注入 `inject.js`（降低 97% 每秒 CDP WebSocket 开销）**：
+  - `tick()` 优先发送 `~1.5KB` 轻量 `update(payload)` 调用；仅当页面首次打开、刷新或 `VER` 版本变更返回 `{ needInject: true }` 时，才在同一轮内毫秒级补推完整 `52.7KB` `inject.js`，省去每秒重复传输与 V8 重解析开销，同时移除未使用的死变量 `bridgeCfg`。
+- **多会话切换零重扫与 LS 探活零冗余子进程**：
+  - 移除会话切换时的 `S.turns.clear()`，改为保留最近 64 个会话增量偏移量（LRU 淘汰），在百轮长对话标签间反复切换不再从头重扫数 MB 的 `transcript.jsonl`。
+  - `discoverLsConnection()` 在 `fast-path-tcp` 端口未变且缓存 `lsConn.pid` 内存级探活（`process.kill(pid, 0)`）存活时直接复用 PID，省去每 30s 重复拉起 `netstat` 与 `tasklist` 子进程。
+- **根治 Windows `cmd.exe /c agy-node.cmd` 包装层导致的待命孤儿进程堆积**：
+  - 穿透 `cmd.exe` 中间层解析真实创建者（`language_server.exe`）PID；在无 `ANTIGRAVITY_LS_ADDRESS` 的待命分支与定期看门狗中，检测到创建者进程已退出且关联端口已关闭时自动释放锁并干净退出。
+- **细节完善**：
+  - `idequota.cjs` 补齐新版桌面端跨平台存储路径（`%APPDATA%/Antigravity`、`~/Library/Application Support/Antigravity`、`~/.config/Antigravity`）。
+  - 修复辅助栏「停用状态行」按钮（`/api/toggle` 真正维护 `S.disabled` 状态并立即调用 `unmount()` 卸载状态条，再次点击秒级恢复）。
+
 ## [1.9.2] - 2026-12-04
 
 ### 根治退出重登触发 `loadCodeAssist: context canceled` 报错、修复账号显示错位与多窗口切号加固
