@@ -481,7 +481,9 @@ async function discoverLsConnection(force = false) {
         fastPid = mPort ? resolveLsPidByPort(mPort[1]) : 0;
       }
       lsConn = { at: Date.now(), base: fastBase, csrf: envCsrf, pid: fastPid };
-      log('LS_DISCOVERED', `fast-path-tcp base=${fastBase} pid=${fastPid} csrf=...${envCsrf.slice(-6)}`);
+      if (fastBase !== prevBase || fastPid !== prevPid) {
+        log('LS_DISCOVERED', `fast-path-tcp base=${fastBase} pid=${fastPid} csrf=...${envCsrf.slice(-6)}`);
+      }
       return lsConn;
     }
   }
@@ -606,8 +608,10 @@ function postHttp(base, method, body, csrf, timeout = 10000) {
 
 async function rpc(method, body, timeout = 10000) {
   let conn = await discoverLsConnection();
+  let lastRes = null;
   if (conn && conn.base) {
     const res = await postHttp(conn.base, method, body, conn.csrf, timeout);
+    lastRes = res;
     if (isValidRpcResponse(method, res)) {
       lsFailureCount = 0;
       return res.data;
@@ -627,11 +631,12 @@ async function rpc(method, body, timeout = 10000) {
       }
       return null;
     }
-    if (res.ok || res.status === 401 || res.err || res.timeout) {
-      // 鉴权失败、连接断开或返回非预期载荷（例如端口被其他进程复用），强制重新探测
+    // 仅在鉴权失效(401)、本地连接错误或返回非预期结构时重探测重试；上游超时(res.timeout)不背靠背二次重发，避免单轮阻塞 20s 与加倍压迫上游
+    if (res.ok || res.status === 401 || res.err) {
       conn = await discoverLsConnection(true);
       if (conn && conn.base) {
         const retryRes = await postHttp(conn.base, method, body, conn.csrf, timeout);
+        lastRes = retryRes;
         if (isValidRpcResponse(method, retryRes)) {
           lsFailureCount = 0;
           return retryRes.data;
@@ -654,9 +659,17 @@ async function rpc(method, body, timeout = 10000) {
     lsFailureCount = 0;
     return null;
   }
+  // 关键区分：若仅因上游 Google 慢响应超时/限流/5xx 失败，但本地 LS 端口 TCP 仍健康存活且未报 401（CSRF 未变），
+  // 说明本地 language_server 并未重启或换端口，绝不误累加 lsFailureCount 触发无谓的 LS_LOST_AUTO_EXIT 自杀重启
+  if (conn && conn.base && lastRes && (lastRes.timeout || (lastRes.status >= 429 && lastRes.status !== 401))) {
+    const hostPort = conn.base.replace(/^https?:\/\//i, '');
+    if (await probeTcpAlive(hostPort, 600)) {
+      lsFailureCount = 0;
+      return null;
+    }
+  }
   lsFailureCount++;
-  // 如果与 Language Server 连续失联超过 6 次（约 15~20 秒），说明 LS 已重启或被更换，自身作为旧侧载已无法获得新 Token
-  // 主动解除单例锁并优雅退出，让宿主拉起的新侧载（带有最新 CSRF Token 与端口）接管
+  // 仅当本地 Language Server 端口真正失联或 CSRF Token 已失效连续达 6 次时，主动让出单例锁交由宿主新侧载接管
   if (lsFailureCount >= 6) {
     yieldLockAndExit('LS_LOST_AUTO_EXIT', `consecutive failures=${lsFailureCount}; yielding lock for fresh host sidecar`);
   }
@@ -696,6 +709,8 @@ function formatResetTime(iso) {
   return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
 }
 
+let lastQuotaFailAt = 0;
+
 async function quota(model = '', force = false) {
   const now = Date.now();
   // 未登录 / 登录过渡 / 新账号刚写入 5s 缓冲期内，不发起配额 RPC，绝不与官方 loadCodeAssist singleflight 冲突
@@ -704,11 +719,19 @@ async function quota(model = '', force = false) {
   }
   // 缓存 8 秒（模型改变或显式触发强刷时立即刷新）
   if (!force && S.q.d && now - S.q.at < 8000 && S.q.model === model) return S.q.d;
+  // 上游配额接口超时/瞬态失败后退避冷却 15 秒，避免每秒背靠背连续重发 forceRefresh 请求
+  if (!force && lastQuotaFailAt && (now - lastQuotaFailAt < 15000)) {
+    return S.q.d || { h5: null, wk: null };
+  }
 
   // 定期带 forceRefresh: true 向上游 Google 查询最新配额，避免 LS 返回内部陈旧快照
   const shouldForce = force || !S.q.at || (now - S.q.at >= 8000);
   const r = await rpc('RetrieveUserQuotaSummary', { forceRefresh: shouldForce }, 10000);
-  if (!isValidQuotaPayload(r)) return S.q.d || { h5: null, wk: null };
+  if (!isValidQuotaPayload(r)) {
+    lastQuotaFailAt = Date.now();
+    return S.q.d || { h5: null, wk: null };
+  }
+  lastQuotaFailAt = 0;
   const p = r.response !== undefined ? r.response : r;
 
   const groups = Array.isArray(p.groups) ? p.groups : [];
@@ -1567,6 +1590,7 @@ function smoothQuotaForAccount(target) {
   // 清空时间戳使新 LS 拉起后第一时间拉取最新真实额度，但在此之前 S.q.d 始终保持有效数值
   S.q.at = 0;
   S.q.model = '';
+  lastQuotaFailAt = 0;
 }
 
 /** 精准定位当前窗口所连 language_server.exe 的单个 PID（避免多开窗口误杀）；找不到时返回 0 */
